@@ -1,7 +1,11 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use thiserror::Error;
 use tracing::{Level, info};
 use tracing_subscriber::filter::EnvFilter;
+use url::Url;
+
+mod git;
+use git::Hash;
 
 #[derive(Debug, Error)]
 pub(crate) enum BackportError {}
@@ -9,7 +13,34 @@ pub(crate) enum BackportError {}
 #[derive(Debug, Parser)]
 #[command(about)]
 #[command(version)]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Backport a commit by hash
+    Commit {
+        /// Git remote name or URL to a git repository.
+        #[arg(default_value = "origin", long = "remote")]
+        remote: String,
+
+        /// Git reference name to backport from.
+        #[arg(default_value = "main", long = "ref")]
+        ref_name: String,
+
+        /// Commit hashes to backport
+        #[arg(required = true)]
+        hashes: Vec<Hash>,
+    },
+    /// Backport a patch by URL
+    Patch {
+        /// Patch URLs to backport
+        #[arg(required = true)]
+        urls: Vec<Url>,
+    },
+}
 
 fn main() -> Result<(), BackportError> {
     tracing_subscriber::fmt()
@@ -24,7 +55,29 @@ fn main() -> Result<(), BackportError> {
 
     let cli = Cli::parse();
 
-    info!("cli = {:#?}", cli);
+    match &cli.command {
+        Commands::Commit {
+            remote,
+            ref_name,
+            hashes,
+        } => {
+            info!(
+                "Backporting {} commits from remote {} reference {}",
+                hashes.len(),
+                remote,
+                ref_name,
+            );
+            for hash in hashes {
+                info!("  - {}", hash.as_ref());
+            }
+        }
+        Commands::Patch { urls } => {
+            info!("Backporting {} patches by URL", urls.len());
+            for url in urls {
+                info!("  - {}", url);
+            }
+        }
+    };
 
     Ok(())
 }
