@@ -1,11 +1,11 @@
 use clap::{Parser, Subcommand};
 use thiserror::Error;
-use tracing::{Level, info};
+use tracing::{Level, error, info};
 use tracing_subscriber::filter::EnvFilter;
 use url::Url;
 
 mod git;
-use git::Hash;
+use git::{Hash, resolve_remote_url};
 
 #[derive(Debug, Error)]
 pub(crate) enum BackportError {}
@@ -60,17 +60,23 @@ fn main() -> Result<(), BackportError> {
             remote,
             ref_name,
             hashes,
-        } => {
-            info!(
-                "Backporting {} commits from remote {} reference {}",
-                hashes.len(),
-                remote,
-                ref_name,
-            );
-            for hash in hashes {
-                info!("  - {}", hash.as_ref());
+        } => match resolve_remote_url(remote) {
+            Ok(url) => {
+                info!(
+                    "Backporting {} commits from remote {} reference {}",
+                    hashes.len(),
+                    url.as_str(),
+                    ref_name,
+                );
+                for hash in hashes {
+                    info!("  - {}", hash.as_ref());
+                }
             }
-        }
+            Err(e) => {
+                error!("{}", e);
+                std::process::exit(1);
+            }
+        },
         Commands::Patch { urls } => {
             info!("Backporting {} patches by URL", urls.len());
             for url in urls {
