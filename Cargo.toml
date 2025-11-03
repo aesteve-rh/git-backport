@@ -8,6 +8,7 @@ version = "0.1.0"
 [dependencies]
 clap = { version = "4.5", features = ["cargo", "derive"] }
 git-url-parse = "0.6.0"
+jiff = "0.2.15"
 serde = "1.0.228"
 thiserror = "2.0.17"
 tracing = "0.1.41"

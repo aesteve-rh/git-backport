@@ -949,6 +949,186 @@ mod is_commit_in_branch_tests {
     }
 }
 
+/// Retrieves a commit message in medium format for a given commit hash.
+/// Medium format includes commit hash, author, date, and commit message.
+fn get_commit_message_in_dir(commit: &Hash, work_dir: &Path) -> Result<String, GitError> {
+    if !commit_exists_in_dir(commit, work_dir).unwrap() {
+        return Err(GitError::CommitNotFound(commit.as_ref().to_string()));
+    }
+
+    let output = Command::new("git")
+        .current_dir(work_dir)
+        .args(["show", "--format=medium", "--no-patch", commit.as_ref()])
+        .output()
+        .map_err(|e| {
+            GitError::CommandFailed(format!("Failed to execute git show --format=medium: {}", e))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(GitError::CommandFailed(format!(
+            "git show --format=medium failed: {}",
+            stderr
+        )));
+    }
+
+    let message = String::from_utf8(output.stdout)
+        .map_err(|e| GitError::CommandFailed(format!("Invalid UTF-8 in git output: {}", e)))?;
+
+    Ok(message)
+}
+
+/// Retrieves a commit message in medium format for a given commit hash.
+/// Medium format includes commit hash, author, date, and commit message.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn get_commit_message(commit: &Hash) -> Result<String, GitError> {
+    get_commit_message_in_dir(commit, &current_dir().unwrap())
+}
+
+#[cfg(test)]
+mod get_commit_message_tests {
+    use rstest::rstest;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::git::test_helpers::{git_repo, git_repo_with_commits};
+
+    #[rstest]
+    fn test_get_commit_message_main(git_repo_with_commits: (TempDir, String, String)) {
+        // Test retrieving commit message in medium format for main commit
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let hash = Hash::from_str(&main_commit).expect("Invalid commit hash");
+        let result = get_commit_message_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+
+        assert_eq!(
+            result.unwrap(),
+            format!(
+                "\
+commit {main_commit}
+Author: Test User <test@example.com>
+Date:   1970-01-01 00:00:00 +0000
+
+    Second commit on main
+"
+            )
+        );
+    }
+
+    #[rstest]
+    fn test_get_commit_message_with_multiline(git_repo: TempDir) {
+        // Test retrieving commit message with multiline message
+        let repo_path = git_repo.path();
+
+        // Create a commit with a multiline message
+        std::fs::write(repo_path.join("file.txt"), "content").expect("Failed to create file.txt");
+        test_helpers::run_git_command(&["add", "file.txt"], repo_path)
+            .expect("Failed to add file.txt");
+
+        // Create commit with multiline message using -m multiple times
+        let output = test_helpers::run_git_command(
+            &[
+                "commit",
+                "-m",
+                "First line of commit message",
+                "-m",
+                "Second line of commit message",
+                "-m",
+                "Third line of commit message",
+            ],
+            repo_path,
+        )
+        .expect("Failed to create commit");
+        if !output.status.success() {
+            panic!(
+                "Failed to create commit: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Get the commit hash
+        let output = test_helpers::run_git_command(&["rev-parse", "HEAD"], repo_path)
+            .expect("Failed to get commit hash");
+        if !output.status.success() {
+            panic!(
+                "Failed to get commit hash: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let commit_hash = String::from_utf8(output.stdout)
+            .expect("Invalid UTF-8 in commit hash")
+            .trim()
+            .to_string();
+
+        let hash = Hash::from_str(&commit_hash).expect("Invalid commit hash");
+        let result = get_commit_message_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+
+        assert_eq!(
+            result.unwrap(),
+            format!(
+                "\
+commit {commit_hash}
+Author: Test User <test@example.com>
+Date:   1970-01-01 00:00:00 +0000
+
+    First line of commit message
+    
+    Second line of commit message
+    
+    Third line of commit message
+"
+            )
+        );
+    }
+
+    #[rstest]
+    fn test_get_commit_message_invalid_hash(git_repo_with_commits: (TempDir, String, String)) {
+        // Test with a non-existent commit hash
+        let (git_repo, _, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Use a valid hash format but non-existent commit
+        let hash = Hash::from_str("1234567890abcdef1234567890abcdef12345678")
+            .expect("Invalid hash format");
+        let result = get_commit_message_in_dir(&hash, repo_path);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            GitError::CommitNotFound(_) => {}
+            _ => panic!("Expected CommitNotFound error"),
+        }
+    }
+
+    #[rstest]
+    fn test_get_commit_message_short_hash(git_repo_with_commits: (TempDir, String, String)) {
+        // Test retrieving commit message using a short hash
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Use first 7 characters of the hash (minimum valid short hash)
+        let short_hash = &main_commit[..7];
+        let hash = Hash::from_str(short_hash).expect("Invalid hash format");
+        let result = get_commit_message_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+
+        assert_eq!(
+            result.unwrap(),
+            format!(
+                "\
+commit {main_commit}
+Author: Test User <test@example.com>
+Date:   1970-01-01 00:00:00 +0000
+
+    Second commit on main
+"
+            )
+        );
+    }
+}
+
 #[cfg(test)]
 mod test_helpers {
     use std::{
@@ -957,6 +1137,7 @@ mod test_helpers {
         str::FromStr,
     };
 
+    use jiff::{Timestamp, fmt::rfc2822, tz::TimeZone};
     use rstest::fixture;
     use tempfile::TempDir;
 
@@ -996,9 +1177,14 @@ mod test_helpers {
     }
 
     pub(super) fn run_git_command(args: &[&str], work_dir: &Path) -> Result<Output, GitError> {
+        let epoch_date =
+            rfc2822::to_string(&Timestamp::UNIX_EPOCH.to_zoned(TimeZone::UTC)).unwrap();
+
         Command::new("git")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_DATE", &epoch_date)
+            .env("GIT_COMMITTER_DATE", &epoch_date)
             .current_dir(work_dir)
             .args(args)
             .output()
