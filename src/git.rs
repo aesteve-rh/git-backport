@@ -521,6 +521,148 @@ mod ref_exists_tests {
     }
 }
 
+/// Internal function that checks if a commit exists in a given directory.
+fn commit_exists_in_dir(commit: &Hash, work_dir: &Path) -> Result<bool, GitError> {
+    let output = Command::new("git")
+        .current_dir(work_dir)
+        .args(["cat-file", "-e", commit.as_ref()])
+        .output()
+        .map_err(|e| GitError::CommandFailed(format!("Failed to execute git cat-file: {}", e)))?;
+
+    // git cat-file -e commit <commit> exits with:
+    // 0 if the commit exists
+    // 1 if the commit doesn't exist
+    // non-zero/one if there's an error (e.g., commit is invalid)
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(GitError::CommandFailed(format!(
+                "git cat-file -e failed: Exit code: {:?}, Error: {}",
+                output.status.code(),
+                stderr
+            )))
+        }
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn commit_exists(commit: &Hash) -> Result<bool, GitError> {
+    commit_exists_in_dir(commit, &current_dir().unwrap())
+}
+
+#[cfg(test)]
+mod commit_exists_tests {
+    use rstest::rstest;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::git::test_helpers::{git_repo, git_repo_with_commits};
+
+    #[rstest]
+    fn test_commit_exists_main(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that an existing commit is detected
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let hash = Hash::from_str(&main_commit).expect("Invalid commit hash");
+        let result = commit_exists_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_commit_exists_feature(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a commit on feature branch exists
+        let (git_repo, _, feature_commit) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let hash = Hash::from_str(&feature_commit).expect("Invalid commit hash");
+        let result = commit_exists_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_commit_does_not_exist(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a non-existent commit returns false
+        let (git_repo, _, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Use a valid hash format but non-existent commit
+        let hash = Hash::from_str("1234567890abcdef1234567890abcdef12345678")
+            .expect("Invalid hash format");
+        let result = commit_exists_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), false);
+    }
+
+    #[rstest]
+    fn test_commit_exists_empty_repo(git_repo: TempDir) {
+        // Test that commits don't exist in an empty repo
+        let repo_path = git_repo.path();
+
+        // Use a valid hash format but non-existent commit
+        let hash = Hash::from_str("1234567890abcdef1234567890abcdef12345678")
+            .expect("Invalid hash format");
+        let result = commit_exists_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), false);
+    }
+
+    #[rstest]
+    fn test_commit_exists_after_creating_commit(git_repo: TempDir) {
+        // Test that a commit exists after creating it
+        let repo_path = git_repo.path();
+
+        // Create a file and commit
+        std::fs::write(repo_path.join("file.txt"), "content").expect("Failed to create file.txt");
+        test_helpers::run_git_command(&["add", "file.txt"], repo_path)
+            .expect("Failed to add file.txt");
+        let output = test_helpers::run_git_command(&["commit", "-m", "Initial commit"], repo_path)
+            .expect("Failed to create commit");
+        if !output.status.success() {
+            panic!(
+                "Failed to create commit: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Get the commit hash
+        let output = test_helpers::run_git_command(&["rev-parse", "HEAD"], repo_path)
+            .expect("Failed to get commit hash");
+        if !output.status.success() {
+            panic!(
+                "Failed to get commit hash: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let commit_hash = String::from_utf8(output.stdout).expect("Invalid UTF-8 in commit hash");
+
+        // Verify the commit exists
+        let hash = Hash::from_str(commit_hash.trim()).expect("Invalid commit hash");
+        let result = commit_exists_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_commit_exists_short_hash(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that short commit hashes work
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Use a shortened version of the commit hash (first 8 characters)
+        let short_hash = &main_commit[..8.min(main_commit.len())];
+        let hash = Hash::from_str(short_hash).expect("Invalid hash format");
+        let result = commit_exists_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+}
+
 #[cfg(test)]
 mod test_helpers {
     use std::{
