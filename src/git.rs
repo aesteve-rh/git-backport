@@ -273,17 +273,266 @@ pub(crate) fn resolve_remote_url(remote: &str) -> Result<Url, GitError> {
     resolve_remote_url_in_dir(remote, &current_dir().unwrap())
 }
 
+fn ref_exists_in_dir(branch: &str, work_dir: &Path) -> Result<bool, GitError> {
+    let output = Command::new("git")
+        .current_dir(work_dir)
+        .args(["show-ref", "--branches", "--tags", "--quiet", branch])
+        .output()
+        .map_err(|e| GitError::CommandFailed(format!("Failed to execute git show-ref: {}", e)))?;
+
+    // git show-ref --branches --tags --quiet exits with:
+    // 0 if the ref exists (as a branch or tag)
+    // 1 if the ref doesn't exist in either namespace
+    // non-zero/one if there's an error
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(GitError::CommandFailed(format!(
+                "git show-ref failed: Exit code: {:?}, Error: {}",
+                output.status.code(),
+                stderr
+            )))
+        }
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn ref_exists(branch: &str) -> Result<bool, GitError> {
+    ref_exists_in_dir(branch, &current_dir().unwrap())
+}
+
+#[cfg(test)]
+mod ref_exists_tests {
+    use rstest::rstest;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::git::test_helpers::{git_repo, git_repo_with_commits};
+
+    #[rstest]
+    fn test_branch_exists_main(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that main branch exists
+        let (git_repo, _, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let result = ref_exists_in_dir("main", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_branch_exists_feature(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that feature branch exists
+        let (git_repo, _, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let result = ref_exists_in_dir("feature", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_branch_does_not_exist(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a non-existent branch returns false
+        let (git_repo, _, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let result = ref_exists_in_dir("nonexistent-branch-12345", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), false);
+    }
+
+    #[rstest]
+    fn test_branch_exists_empty_repo(git_repo: TempDir) {
+        // Test that a branch doesn't exist in an empty repo
+        let repo_path = git_repo.path();
+
+        // Set up the branch name but don't create any commits
+        test_helpers::run_git_command(&["symbolic-ref", "HEAD", "refs/heads/main"], repo_path)
+            .expect("Failed to set default branch to main");
+
+        let result = ref_exists_in_dir("main", repo_path);
+        // In an empty repo, main branch doesn't exist yet (no commits)
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), false);
+    }
+
+    #[rstest]
+    fn test_branch_exists_after_commit(git_repo: TempDir) {
+        // Test that a branch exists after creating a commit
+        let repo_path = git_repo.path();
+
+        // Set up the branch name
+        test_helpers::run_git_command(&["symbolic-ref", "HEAD", "refs/heads/main"], repo_path)
+            .expect("Failed to set default branch to main");
+
+        // Create a file and commit
+        std::fs::write(repo_path.join("file.txt"), "content").expect("Failed to create file.txt");
+        test_helpers::run_git_command(&["add", "file.txt"], repo_path)
+            .expect("Failed to add file.txt");
+        let output = test_helpers::run_git_command(&["commit", "-m", "Initial commit"], repo_path)
+            .expect("Failed to create commit");
+        if !output.status.success() {
+            panic!(
+                "Failed to create commit: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Now main branch should exist
+        let result = ref_exists_in_dir("main", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_branch_exists_multiple_branches(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that multiple branches exist
+        let (git_repo, _, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Both main and feature should exist
+        let main_result = ref_exists_in_dir("main", repo_path);
+        assert!(main_result.is_ok());
+        assert_eq!(main_result.unwrap(), true);
+
+        let feature_result = ref_exists_in_dir("feature", repo_path);
+        assert!(feature_result.is_ok());
+        assert_eq!(feature_result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_tag_exists(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a tag exists
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Create a tag pointing to main
+        let output = test_helpers::run_git_command(
+            &["tag", "-a", "v1.0.0", "-m", "Version 1.0.0", &main_commit],
+            repo_path,
+        )
+        .expect("Failed to create tag");
+        if !output.status.success() {
+            panic!(
+                "Failed to create tag: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Verify the tag exists
+        let result = ref_exists_in_dir("v1.0.0", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_tag_does_not_exist(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a non-existent tag returns false
+        let (git_repo, _, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let result = ref_exists_in_dir("nonexistent-tag-v999", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), false);
+    }
+
+    #[rstest]
+    fn test_lightweight_tag_exists(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a lightweight tag exists
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Create a lightweight tag (no -a flag)
+        let output = test_helpers::run_git_command(&["tag", "v1.0.0", &main_commit], repo_path)
+            .expect("Failed to create lightweight tag");
+        if !output.status.success() {
+            panic!(
+                "Failed to create lightweight tag: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Verify the lightweight tag exists
+        let result = ref_exists_in_dir("v1.0.0", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_multiple_tags_exist(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that multiple tags exist
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Create multiple tags
+        for tag_name in ["v1.0.0", "v1.1.0", "v2.0.0"] {
+            let output = test_helpers::run_git_command(&["tag", tag_name, &main_commit], repo_path)
+                .expect(&format!("Failed to create tag {}", tag_name));
+            if !output.status.success() {
+                panic!(
+                    "Failed to create tag {}: {}",
+                    tag_name,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+
+        // Verify all tags exist
+        for tag_name in ["v1.0.0", "v1.1.0", "v2.0.0"] {
+            let result = ref_exists_in_dir(tag_name, repo_path);
+            assert!(result.is_ok(), "Tag {} should exist", tag_name);
+            assert_eq!(result.unwrap(), true, "Tag {} should return true", tag_name);
+        }
+    }
+
+    #[rstest]
+    fn test_tag_and_branch_with_same_name(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that we can distinguish between a tag and branch with the same name
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Create a tag named "release"
+        let output = test_helpers::run_git_command(&["tag", "release", &main_commit], repo_path)
+            .expect("Failed to create tag");
+        if !output.status.success() {
+            panic!(
+                "Failed to create tag: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Create a branch named "release"
+        let output = test_helpers::run_git_command(&["branch", "release"], repo_path)
+            .expect("Failed to create branch");
+        if !output.status.success() {
+            panic!(
+                "Failed to create branch: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // ref_exists_in_dir should find "release" since it exists as both a tag and branch
+        let result = ref_exists_in_dir("release", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+}
+
 #[cfg(test)]
 mod test_helpers {
     use std::{
         path::Path,
         process::{Command, Output},
+        str::FromStr,
     };
 
     use rstest::fixture;
     use tempfile::TempDir;
 
-    use super::GitError;
+    use super::{GitError, Hash};
 
     pub(super) const ORIGIN_REMOTE_URL: &str = "https://github.com/user/repo.git";
 
@@ -324,6 +573,128 @@ mod test_helpers {
             .args(args)
             .output()
             .map_err(|e| GitError::CommandFailed(format!("Failed to execute git command: {}", e)))
+    }
+
+    /// Fixture that creates a git repository with commits on main and a feature branch
+    #[fixture]
+    pub(super) fn git_repo_with_commits(git_repo: TempDir) -> (TempDir, String, String) {
+        let repo_path = git_repo.path();
+
+        // Initialize with main as the default branch name
+        run_git_command(&["symbolic-ref", "HEAD", "refs/heads/main"], repo_path)
+            .expect("Failed to set default branch to main");
+
+        // Create initial commit on main
+        std::fs::write(repo_path.join("file1.txt"), "content1")
+            .expect("Failed to create file1.txt");
+        run_git_command(&["add", "file1.txt"], repo_path).expect("Failed to add file1.txt");
+        let output = run_git_command(&["commit", "-m", "Initial commit on main"], repo_path)
+            .expect("Failed to create initial commit");
+        if !output.status.success() {
+            panic!(
+                "Failed to create initial commit: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Get the first commit hash (use full hash, not abbreviated)
+        let output = run_git_command(&["rev-parse", "HEAD"], repo_path)
+            .expect("Failed to get first commit hash");
+        if !output.status.success() {
+            panic!(
+                "Failed to get first commit hash: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let first_commit = String::from_utf8(output.stdout)
+            .expect("Invalid UTF-8 in commit hash")
+            .trim()
+            .to_string();
+
+        // Verify it's a valid hash
+        Hash::from_str(&first_commit).expect("First commit hash is invalid");
+
+        // Create a second commit on main
+        std::fs::write(repo_path.join("file2.txt"), "content2")
+            .expect("Failed to create file2.txt");
+        run_git_command(&["add", "file2.txt"], repo_path).expect("Failed to add file2.txt");
+        let output = run_git_command(&["commit", "-m", "Second commit on main"], repo_path)
+            .expect("Failed to create second commit");
+        if !output.status.success() {
+            panic!(
+                "Failed to create second commit: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Get the second commit hash
+        let output = run_git_command(&["rev-parse", "HEAD"], repo_path)
+            .expect("Failed to get second commit hash");
+        if !output.status.success() {
+            panic!(
+                "Failed to get second commit hash: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let second_commit = String::from_utf8(output.stdout)
+            .expect("Invalid UTF-8 in commit hash")
+            .trim()
+            .to_string();
+
+        // Verify it's a valid hash
+        Hash::from_str(&second_commit).expect("Second commit hash is invalid");
+
+        // Create and checkout a feature branch from the first commit
+        let output = run_git_command(&["checkout", "-b", "feature", &first_commit], repo_path)
+            .expect("Failed to create feature branch");
+        if !output.status.success() {
+            panic!(
+                "Failed to create feature branch: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Create a commit on the feature branch
+        std::fs::write(repo_path.join("file3.txt"), "content3")
+            .expect("Failed to create file3.txt");
+        run_git_command(&["add", "file3.txt"], repo_path).expect("Failed to add file3.txt");
+        let output = run_git_command(&["commit", "-m", "Commit on feature branch"], repo_path)
+            .expect("Failed to create commit on feature branch");
+        if !output.status.success() {
+            panic!(
+                "Failed to create commit on feature branch: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Get the feature branch commit hash
+        let output = run_git_command(&["rev-parse", "HEAD"], repo_path)
+            .expect("Failed to get feature branch commit hash");
+        if !output.status.success() {
+            panic!(
+                "Failed to get feature branch commit hash: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let feature_commit = String::from_utf8(output.stdout)
+            .expect("Invalid UTF-8 in commit hash")
+            .trim()
+            .to_string();
+
+        // Verify it's a valid hash
+        Hash::from_str(&feature_commit).expect("Feature commit hash is invalid");
+
+        // Switch back to main
+        let output = run_git_command(&["checkout", "main"], repo_path)
+            .expect("Failed to switch back to main");
+        if !output.status.success() {
+            panic!(
+                "Failed to switch back to main: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        (git_repo, second_commit, feature_commit)
     }
 }
 
