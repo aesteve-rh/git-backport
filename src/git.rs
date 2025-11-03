@@ -203,6 +203,12 @@ pub(crate) enum GitError {
     #[error("Failed to execute git command: {0}")]
     CommandFailed(String),
 
+    #[error("Commit '{0}' not found")]
+    CommitNotFound(String),
+
+    #[error("Ref '{0}' not found")]
+    RefNotFound(String),
+
     #[error("Remote '{0}' not found")]
     RemoteNotFound(String),
 
@@ -663,6 +669,286 @@ mod commit_exists_tests {
     }
 }
 
+/// Internal function that checks if a commit is part of a given branch with an optional working
+/// directory.
+///
+/// `work_dir` is an optional working directory for the git command.
+/// If `None`, the command runs in the current directory.
+/// Returns `Ok(true)` if the commit is part of the branch, `Ok(false)` otherwise.
+fn is_commit_in_ref_in_dir(
+    commit: &Hash,
+    ref_name: &str,
+    work_dir: &Path,
+) -> Result<bool, GitError> {
+    if !ref_exists_in_dir(ref_name, work_dir).unwrap() {
+        return Err(GitError::RefNotFound(ref_name.to_string()));
+    }
+
+    if !commit_exists_in_dir(commit, work_dir).unwrap() {
+        return Err(GitError::CommitNotFound(commit.as_ref().to_string()));
+    }
+
+    // Use git merge-base --is-ancestor to check if the commit is an ancestor of the ref
+    // This returns true if the commit is part of the branch's history
+    let output = Command::new("git")
+        .current_dir(work_dir)
+        .args(["merge-base", "--is-ancestor", commit.as_ref(), ref_name])
+        .output()
+        .map_err(|e| {
+            GitError::CommandFailed(format!(
+                "Failed to execute git merge-base --is-ancestor: {}",
+                e
+            ))
+        })?;
+
+    // git merge-base --is-ancestor exits with:
+    // 0 if commit is an ancestor of ref (commit is in ref)
+    // 1 if commit is not an ancestor of ref (commit is not in ref)
+    // non-zero/one if there's an error (e.g., commit or branch doesn't exist)
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(GitError::CommandFailed(format!(
+                "git merge-base --is-ancestor failed: Exit code: {:?}, Error: {}",
+                output.status.code(),
+                stderr
+            )))
+        }
+    }
+}
+
+/// Checks if a commit is part of a given branch.
+/// Returns `Ok(true)` if the commit is part of the branch, `Ok(false)` otherwise.
+pub(crate) fn is_commit_in_ref(commit: &Hash, ref_name: &str) -> Result<bool, GitError> {
+    is_commit_in_ref_in_dir(commit, ref_name, &current_dir().unwrap())
+}
+
+#[cfg(test)]
+mod is_commit_in_branch_tests {
+    use rstest::rstest;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::git::test_helpers::git_repo_with_commits;
+
+    #[rstest]
+    fn test_commit_in_branch(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a commit on main branch is detected as being in main
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let hash = Hash::from_str(&main_commit).expect("Invalid commit hash");
+        let result = is_commit_in_ref_in_dir(&hash, "main", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_commit_not_in_branch(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a commit on feature branch is NOT in main
+        let (git_repo, _, feature_commit) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let hash = Hash::from_str(&feature_commit).expect("Invalid commit hash");
+        let result = is_commit_in_ref_in_dir(&hash, "main", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), false);
+    }
+
+    #[rstest]
+    fn test_commit_in_feature_branch(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a commit on feature branch IS in the feature branch
+        let (git_repo, _, feature_commit) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let hash = Hash::from_str(&feature_commit).expect("Invalid commit hash");
+        let result = is_commit_in_ref_in_dir(&hash, "feature", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_commit_ancestor_in_branch(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that an ancestor commit (first commit) is in main branch
+        let (git_repo, _, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Get the first commit (parent of the second commit on main)
+        let output = test_helpers::run_git_command(&["rev-parse", "main~1"], repo_path)
+            .expect("Failed to get ancestor commit hash");
+        if !output.status.success() {
+            panic!(
+                "Failed to get ancestor commit hash: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let ancestor_commit =
+            String::from_utf8(output.stdout).expect("Invalid UTF-8 in commit hash");
+
+        let hash = Hash::from_str(ancestor_commit.trim()).expect("Invalid commit hash");
+        let result = is_commit_in_ref_in_dir(&hash, "main", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_invalid_commit_hash(git_repo_with_commits: (TempDir, String, String)) {
+        // Test with a non-existent commit hash
+        let (git_repo, _, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Use a valid hash format but non-existent commit
+        let hash = Hash::from_str("1234567890abcdef1234567890abcdef12345678")
+            .expect("Invalid hash format");
+        let result = is_commit_in_ref_in_dir(&hash, "main", repo_path);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            GitError::CommitNotFound(_) => {}
+            _ => panic!("Expected CommitNotFound error"),
+        }
+    }
+
+    #[rstest]
+    fn test_invalid_branch_name(git_repo_with_commits: (TempDir, String, String)) {
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        // Test with a non-existent branch name
+        let repo_path = git_repo.path();
+
+        let hash = Hash::from_str(&main_commit).expect("Invalid commit hash");
+        let result = is_commit_in_ref_in_dir(&hash, "nonexistent-branch-12345", repo_path);
+        // Should return an error because the branch doesn't exist
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            GitError::RefNotFound(_) => {}
+            _ => panic!("Expected CommandFailed error"),
+        }
+    }
+
+    #[rstest]
+    fn test_commit_in_tag(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a commit pointed to by a tag is detected as being in the tag
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Create a lightweight tag pointing to the main commit
+        let output = test_helpers::run_git_command(&["tag", "v1.0.0", &main_commit], repo_path)
+            .expect("Failed to create tag");
+        if !output.status.success() {
+            panic!(
+                "Failed to create tag: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let hash = Hash::from_str(&main_commit).expect("Invalid commit hash");
+        let result = is_commit_in_ref_in_dir(&hash, "v1.0.0", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_commit_not_in_tag(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a commit not pointed to by a tag is not detected as being in the tag
+        let (git_repo, main_commit, feature_commit) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Create a tag pointing to the main commit
+        let output = test_helpers::run_git_command(&["tag", "v1.0.0", &main_commit], repo_path)
+            .expect("Failed to create tag");
+        if !output.status.success() {
+            panic!(
+                "Failed to create tag: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Check that feature commit is not in the tag
+        let hash = Hash::from_str(&feature_commit).expect("Invalid commit hash");
+        let result = is_commit_in_ref_in_dir(&hash, "v1.0.0", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), false);
+    }
+
+    #[rstest]
+    fn test_commit_ancestor_in_tag(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that an ancestor commit is detected as being in a tag that points to its descendant
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Create a tag pointing to the main commit (which is the second commit)
+        let output = test_helpers::run_git_command(&["tag", "v1.0.0", &main_commit], repo_path)
+            .expect("Failed to create tag");
+        if !output.status.success() {
+            panic!(
+                "Failed to create tag: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Get the first commit (ancestor of main_commit)
+        let output = test_helpers::run_git_command(&["rev-parse", "main~1"], repo_path)
+            .expect("Failed to get ancestor commit hash");
+        if !output.status.success() {
+            panic!(
+                "Failed to get ancestor commit hash: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let ancestor_commit =
+            String::from_utf8(output.stdout).expect("Invalid UTF-8 in commit hash");
+
+        let hash = Hash::from_str(ancestor_commit.trim()).expect("Invalid commit hash");
+        let result = is_commit_in_ref_in_dir(&hash, "v1.0.0", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_commit_in_annotated_tag(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that a commit pointed to by an annotated tag is detected as being in the tag
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Create an annotated tag pointing to the main commit
+        let output = test_helpers::run_git_command(
+            &["tag", "-a", "-m", "Release v1.0.0", "v1.0.0", &main_commit],
+            repo_path,
+        )
+        .expect("Failed to create annotated tag");
+        if !output.status.success() {
+            panic!(
+                "Failed to create annotated tag: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let hash = Hash::from_str(&main_commit).expect("Invalid commit hash");
+        let result = is_commit_in_ref_in_dir(&hash, "v1.0.0", repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), true);
+    }
+
+    #[rstest]
+    fn test_invalid_tag_name(git_repo_with_commits: (TempDir, String, String)) {
+        // Test with a non-existent tag name
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let hash = Hash::from_str(&main_commit).expect("Invalid commit hash");
+        let result = is_commit_in_ref_in_dir(&hash, "nonexistent-tag-12345", repo_path);
+        // Should return an error because the tag doesn't exist
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            GitError::RefNotFound(_) => {}
+            _ => panic!("Expected RefNotFound error"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod test_helpers {
     use std::{
@@ -687,6 +973,7 @@ mod test_helpers {
         // Initialize a git repository
         run_git_command(&["init"], repo_path).expect("Failed to initialize git repo");
 
+        // Configure git user (required for git commands)
         run_git_command(&["config", "user.name", "Test User"], repo_path)
             .expect("Failed to configure git user name");
         run_git_command(&["config", "user.email", "test@example.com"], repo_path)
@@ -698,6 +985,7 @@ mod test_helpers {
     /// Fixture that creates a temporary git repository with an "origin" remote
     #[fixture]
     pub(super) fn git_repo_with_origin(git_repo: TempDir) -> TempDir {
+        // Add a remote named "origin"
         run_git_command(
             &["remote", "add", "origin", ORIGIN_REMOTE_URL],
             git_repo.path(),

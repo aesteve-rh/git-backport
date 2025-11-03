@@ -5,7 +5,7 @@ use tracing_subscriber::filter::EnvFilter;
 use url::Url;
 
 mod git;
-use git::{Hash, resolve_remote_url};
+use git::{Hash, is_commit_in_ref, resolve_remote_url};
 
 #[derive(Debug, Error)]
 pub(crate) enum BackportError {}
@@ -68,6 +68,15 @@ fn main() -> Result<(), BackportError> {
                     url.as_str(),
                     ref_name,
                 );
+
+                if !hashes
+                    .iter()
+                    .all(|hash| is_commit_in_ref(hash, ref_name).unwrap())
+                {
+                    error!("Some commits are not in the reference");
+                    std::process::exit(1);
+                }
+
                 for hash in hashes {
                     info!("  - {}", hash.as_ref());
                 }
