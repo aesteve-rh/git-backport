@@ -949,6 +949,144 @@ mod is_commit_in_branch_tests {
     }
 }
 
+/// Retrieves a commit title for a given commit hash.
+/// The title is the first line of the commit message.
+fn get_commit_title_in_dir(commit: &Hash, work_dir: &Path) -> Result<String, GitError> {
+    if !commit_exists_in_dir(commit, work_dir).unwrap() {
+        return Err(GitError::CommitNotFound(commit.as_ref().to_string()));
+    }
+
+    let output = Command::new("git")
+        .current_dir(work_dir)
+        .args(["show", "--format=format:%s", "--no-patch", commit.as_ref()])
+        .output()
+        .map_err(|e| {
+            GitError::CommandFailed(format!(
+                "Failed to execute git show --format=format:%s: {}",
+                e
+            ))
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(GitError::CommandFailed(format!(
+            "git show --format=medium failed: {}",
+            stderr
+        )));
+    }
+
+    let title = String::from_utf8(output.stdout)
+        .map_err(|e| GitError::CommandFailed(format!("Invalid UTF-8 in git output: {}", e)))?;
+
+    Ok(title)
+}
+
+/// Retrieves a commit title for a given commit hash.
+/// The title is the first line of the commit message.
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn get_commit_title(commit: &Hash) -> Result<String, GitError> {
+    get_commit_title_in_dir(commit, &current_dir().unwrap())
+}
+
+#[cfg(test)]
+mod get_commit_title_tests {
+    use rstest::rstest;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::git::test_helpers::{git_repo, git_repo_with_commits};
+
+    #[rstest]
+    fn test_get_commit_title_main(git_repo_with_commits: (TempDir, String, String)) {
+        // Test retrieving commit title for main commit
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let hash = Hash::from_str(&main_commit).expect("Invalid commit hash");
+        let result = get_commit_title_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+
+        assert_eq!(result.unwrap(), "Second commit on main");
+    }
+
+    #[rstest]
+    fn test_get_commit_title_with_multiline(git_repo: TempDir) {
+        // Test retrieving commit title with multiline message
+        let repo_path = git_repo.path();
+
+        // Create a commit with a multiline message
+        std::fs::write(repo_path.join("file.txt"), "content").expect("Failed to create file.txt");
+        test_helpers::run_git_command(&["add", "file.txt"], repo_path)
+            .expect("Failed to add file.txt");
+
+        // Create commit with multiline message using -m multiple times
+        let output = test_helpers::run_git_command(
+            &[
+                "commit",
+                "-m",
+                "First line of commit message",
+                "-m",
+                "Second line of commit message",
+                "-m",
+                "Third line of commit message",
+            ],
+            repo_path,
+        )
+        .expect("Failed to create commit");
+        if !output.status.success() {
+            panic!(
+                "Failed to create commit: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Get the commit hash
+        let output = test_helpers::run_git_command(&["rev-parse", "HEAD"], repo_path)
+            .expect("Failed to get commit hash");
+        if !output.status.success() {
+            panic!(
+                "Failed to get commit hash: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let commit_hash = String::from_utf8(output.stdout).expect("Invalid UTF-8 in commit hash");
+
+        let hash = Hash::from_str(commit_hash.trim()).expect("Invalid commit hash");
+        let result = get_commit_title_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+
+        assert_eq!(result.unwrap(), "First line of commit message");
+    }
+
+    #[rstest]
+    fn test_get_commit_title_invalid_hash(git_repo_with_commits: (TempDir, String, String)) {
+        // Test with a non-existent commit hash
+        let (git_repo, _, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let hash = Hash::from_str("1234567890abcdef1234567890abcdef12345678")
+            .expect("Invalid hash format");
+        let result = get_commit_title_in_dir(&hash, repo_path);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            GitError::CommitNotFound(_) => {}
+            _ => panic!("Expected CommitNotFound error"),
+        }
+    }
+
+    #[rstest]
+    fn test_get_commit_title_short_hash(git_repo_with_commits: (TempDir, String, String)) {
+        // Test with a short commit hash
+        let (git_repo, main_commit, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        let hash = Hash::from_str(&main_commit).expect("Invalid commit hash");
+        let result = get_commit_title_in_dir(&hash, repo_path);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), "Second commit on main");
+    }
+}
 /// Retrieves a commit message in medium format for a given commit hash.
 /// Medium format includes commit hash, author, date, and commit message.
 fn get_commit_message_in_dir(commit: &Hash, work_dir: &Path) -> Result<String, GitError> {
