@@ -1,11 +1,14 @@
 use std::{
     env::current_dir,
+    fs::File,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     str::FromStr,
 };
 
 use git_url_parse::GitUrl;
+use jiff::{Zoned, fmt::rfc2822};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug;
@@ -1174,7 +1177,6 @@ fn get_commit_title_in_dir(commit: &Hash, work_dir: &Path) -> Result<String, Git
 
 /// Retrieves a commit title for a given commit hash.
 /// The title is the first line of the commit message.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn get_commit_title(commit: &Hash) -> Result<String, GitError> {
     get_commit_title_in_dir(commit, &current_dir().unwrap())
 }
@@ -1309,7 +1311,6 @@ fn get_commit_message_in_dir(commit: &Hash, work_dir: &Path) -> Result<String, G
 
 /// Retrieves a commit message in medium format for a given commit hash.
 /// Medium format includes commit hash, author, date, and commit message.
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn get_commit_message(commit: &Hash) -> Result<String, GitError> {
     get_commit_message_in_dir(commit, &current_dir().unwrap())
 }
@@ -1750,4 +1751,126 @@ mod resolve_remote_url_tests {
             _ => panic!("Expected RemoteNotFound or CommandFailed"),
         }
     }
+}
+
+pub(crate) fn prepare_patch(
+    tmp_dir: &Path,
+    remote_url: &Url,
+    ref_name: &str,
+    hash: &Hash,
+) -> Result<PathBuf, GitError> {
+    let author = Command::new("git")
+        .args(["config", "user.name"])
+        .output()
+        .map_err(|e| {
+            GitError::CommandFailed(format!("Failed to execute git config user.name: {}", e))
+        })?;
+    if !author.status.success() {
+        panic!(
+            "Failed to get author name: {}",
+            String::from_utf8_lossy(&author.stderr)
+        );
+    }
+
+    let author = String::from_utf8(author.stdout)
+        .expect("Invalid UTF-8 in author name")
+        .trim()
+        .to_string();
+
+    let email = Command::new("git")
+        .args(["config", "user.email"])
+        .output()
+        .map_err(|e| {
+            GitError::CommandFailed(format!("Failed to execute git config user.email: {}", e))
+        })?;
+    if !email.status.success() {
+        panic!(
+            "Failed to get email: {}",
+            String::from_utf8_lossy(&email.stderr)
+        );
+    }
+    let email = String::from_utf8(email.stdout)
+        .expect("Invalid UTF-8 in email")
+        .trim()
+        .to_string();
+    let date = rfc2822::to_string(&Zoned::now()).unwrap();
+
+    let title = get_commit_title(hash).unwrap();
+    let message = get_commit_message(hash).unwrap();
+
+    let message = format!(
+        "\
+From {} Thu Jan  1 00:00:00 1970
+From: {author} <{email}>
+Date: {date}
+Subject: [PATCH] {title}
+
+Upstream Status: {remote_url} {ref_name}
+
+{message}
+
+Signed-off-by: {author} <{email}>
+---
+    ",
+        hash.as_ref()
+    );
+
+    let patch_file_path = tmp_dir.join(format!("{}.patch", hash.as_ref()));
+
+    println!("Patch file path: {}", patch_file_path.display());
+
+    let mut patch_file = File::create(&patch_file_path).expect("Failed to create patch file");
+    patch_file
+        .write_all(message.as_bytes())
+        .expect("Failed to write message to patch file");
+
+    let output = Command::new("git")
+        .args(["diff-tree", "-p", hash.as_ref()])
+        .stdout(patch_file)
+        .output()
+        .map_err(|e| GitError::CommandFailed(format!("Failed to execute git diff-tree: {}", e)))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(GitError::CommandFailed(format!(
+            "git diff-tree failed: {}",
+            stderr
+        )));
+    }
+
+    Ok(patch_file_path)
+}
+
+pub(crate) fn do_commit(patch_file_path: &Path) -> Result<Hash, GitError> {
+    let output = Command::new("git")
+        .args(["am", "-3", patch_file_path.to_str().unwrap()])
+        .output()
+        .map_err(|e| GitError::CommandFailed(format!("Failed to execute git am: {}", e)))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(GitError::CommandFailed(format!(
+            "git am failed: {}",
+            stderr
+        )));
+    }
+
+    // Get the new commit hash
+    let output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| {
+            GitError::CommandFailed(format!("Failed to execute git rev-parse HEAD: {}", e))
+        })?;
+    if !output.status.success() {
+        panic!(
+            "Failed to get feature branch commit hash: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    Ok(Hash::from_str(
+        String::from_utf8(output.stdout)
+            .expect("Invalid UTF-8 in commit hash")
+            .trim(),
+    )
+    .expect("New commit hash is invalid"))
 }

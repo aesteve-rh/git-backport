@@ -9,7 +9,8 @@ use tracing_subscriber::filter::EnvFilter;
 use url::Url;
 
 mod git;
-use git::{Hash, is_commit_in_ref, resolve_remote_url};
+
+use git::{Hash, do_commit, is_commit_in_ref, resolve_remote_url};
 
 #[derive(Debug, Error)]
 pub(crate) enum BackportError {
@@ -21,11 +22,15 @@ pub(crate) enum BackportError {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-enum PatchProvenance {}
+enum PatchProvenance {
+    Hash(Hash),
+}
 
 impl fmt::Display for PatchProvenance {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Ok(())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PatchProvenance::Hash(hash) => f.write_str(hash.as_ref()),
+        }
     }
 }
 
@@ -44,7 +49,6 @@ struct State {
 }
 
 impl State {
-    #[allow(dead_code)]
     #[must_use]
     fn new(patches: &[PatchState]) -> Self {
         let patches = patches.to_vec();
@@ -98,9 +102,11 @@ fn run_state(state: &mut State) {
     while let Some(patch) = state.peek() {
         debug!("Applying patch {}", patch.path.display());
 
-        let _patch = state.pop().unwrap();
+        let new_hash = do_commit(&patch.path).unwrap();
 
-        #[allow(unreachable_code)]
+        info!(" - {} -> {}", patch.provenance, new_hash.as_ref());
+
+        let patch = state.pop().unwrap();
         state.save();
 
         std::fs::remove_file(&patch.path).unwrap();
@@ -204,9 +210,25 @@ fn main() -> Result<(), BackportError> {
                     std::process::exit(1);
                 }
 
-                for hash in hashes {
-                    info!("  - {}", hash.as_ref());
-                }
+                let patches = hashes
+                    .iter()
+                    .map(|hash| {
+                        debug!("Preparing patch for commit {}", hash.as_ref());
+                        PatchState {
+                            provenance: PatchProvenance::Hash(hash.clone()),
+                            path: git::prepare_patch(&patches_dir, &url, ref_name, hash).unwrap(),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+
+                let mut state = State::new(&patches);
+                state.save();
+
+                run_state(&mut state);
+
+                info!("Backported {} commits", hashes.len());
+
+                state.remove();
             }
             Err(e) => {
                 error!("{}", e);
