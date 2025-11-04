@@ -1,4 +1,9 @@
-use std::{env::current_dir, path::Path, process::Command, str::FromStr};
+use std::{
+    env::current_dir,
+    path::{Path, PathBuf},
+    process::Command,
+    str::FromStr,
+};
 
 use git_url_parse::GitUrl;
 use serde::{Deserialize, Serialize};
@@ -214,6 +219,192 @@ pub(crate) enum GitError {
 
     #[error("Invalid remote URL: {0}")]
     InvalidUrl(String),
+}
+
+/// Internal function that returns the path to the .git directory using `git rev-parse --git-dir`.
+///
+/// `work_dir` is the working directory for the git command.
+fn get_git_dir_in_dir(work_dir: &Path) -> Result<PathBuf, GitError> {
+    let output = Command::new("git")
+        .current_dir(work_dir)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .map_err(|e| {
+            GitError::CommandFailed(format!("Failed to execute git rev-parse --git-dir: {}", e))
+        })?;
+
+    debug!("git rev-parse --git-dir output: {:?}", output);
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(GitError::CommandFailed(format!(
+            "git rev-parse --git-dir failed: Exit code: {:?}, Error: {}",
+            output.status.code(),
+            stderr
+        )));
+    }
+
+    let git_dir_str = String::from_utf8(output.stdout)
+        .map_err(|e| GitError::CommandFailed(format!("Invalid UTF-8 in git output: {}", e)))?;
+
+    // Convert the string to a PathBuf
+    // If it's a relative path, resolve it relative to the work_dir
+    let git_dir_path = PathBuf::from(git_dir_str.trim());
+    if git_dir_path.is_absolute() {
+        Ok(git_dir_path)
+    } else {
+        Ok(work_dir.join(git_dir_path))
+    }
+}
+
+/// Returns the path to the .git directory using `git rev-parse --git-dir`.
+pub(crate) fn get_git_dir() -> Result<PathBuf, GitError> {
+    get_git_dir_in_dir(&current_dir().unwrap())
+}
+
+#[cfg(test)]
+mod get_git_dir_tests {
+    use rstest::rstest;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::git::test_helpers::{git_repo, git_repo_with_commits};
+
+    #[rstest]
+    fn test_get_git_dir(git_repo: TempDir) {
+        // Test that we can get the .git directory path
+        let repo_path = git_repo.path();
+        let result = get_git_dir_in_dir(repo_path);
+        assert!(result.is_ok());
+
+        let git_dir = result.unwrap();
+        assert!(git_dir.exists(), "Git directory should exist");
+        assert!(git_dir.is_dir(), "Git directory should be a directory");
+        assert_eq!(git_dir, repo_path.join(".git"));
+    }
+
+    #[rstest]
+    fn test_get_git_dir_absolute_path(git_repo: TempDir) {
+        // Test that the returned path is absolute
+        let repo_path = git_repo.path();
+        let result = get_git_dir_in_dir(repo_path);
+        assert!(result.is_ok());
+
+        let git_dir = result.unwrap();
+        assert!(
+            git_dir.is_absolute(),
+            "Git directory path should be absolute"
+        );
+    }
+
+    #[rstest]
+    fn test_get_git_dir_in_subdirectory(git_repo: TempDir) {
+        // Test that we can get the .git directory from a subdirectory
+        let repo_path = git_repo.path();
+
+        // Create a subdirectory
+        let subdir = repo_path.join("subdir");
+        std::fs::create_dir_all(&subdir).expect("Failed to create subdirectory");
+
+        // Get git dir from subdirectory should still return the repo's .git directory
+        let result = get_git_dir_in_dir(&subdir);
+        assert!(result.is_ok());
+
+        let git_dir = result.unwrap();
+        assert_eq!(git_dir, repo_path.join(".git"));
+    }
+
+    #[rstest]
+    fn test_get_git_dir_nonexistent_directory() {
+        // Test that getting git dir from a non-git directory fails
+        let temp_dir = TempDir::new().expect("Failed to create temp directory");
+        let non_git_dir = temp_dir.path().join("not-a-git-repo");
+        std::fs::create_dir_all(&non_git_dir).expect("Failed to create directory");
+
+        let result = get_git_dir_in_dir(&non_git_dir);
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            GitError::CommandFailed(_) => {}
+            _ => panic!("Expected CommandFailed error"),
+        }
+    }
+
+    #[rstest]
+    fn test_get_git_dir_in_worktree(git_repo_with_commits: (TempDir, String, String)) {
+        // Test that we can get the .git directory from a worktree
+        let (git_repo, _, _) = git_repo_with_commits;
+        let repo_path = git_repo.path();
+
+        // Create a new branch for the worktree (worktrees can't use the same branch)
+        let output =
+            test_helpers::run_git_command(&["branch", "worktree-branch", "main"], repo_path)
+                .expect("Failed to create branch");
+        if !output.status.success() {
+            panic!(
+                "Failed to create branch: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let worktree_tmp_dir = TempDir::new().expect("Failed to create temp directory");
+        let worktree_path = worktree_tmp_dir.path();
+
+        // Create a worktree (worktrees require at least one commit)
+        let output = test_helpers::run_git_command(
+            &[
+                "worktree",
+                "add",
+                worktree_path.to_str().unwrap(),
+                "worktree-branch",
+            ],
+            repo_path,
+        )
+        .expect("Failed to create worktree");
+        if !output.status.success() {
+            panic!(
+                "Failed to create worktree: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Get git dir from worktree should return the worktree's git directory
+        // (which is in .git/worktrees/<worktree-name>)
+        let result = get_git_dir_in_dir(&worktree_path);
+        assert!(result.is_ok());
+
+        let git_dir = result.unwrap();
+        assert!(git_dir.exists(), "Git directory should exist");
+        assert!(git_dir.is_dir(), "Git directory should be a directory");
+        assert!(
+            git_dir.is_absolute(),
+            "Git directory path should be absolute"
+        );
+
+        // The worktree's git dir should be in the main repo's .git/worktrees directory
+        assert!(
+            git_dir.starts_with(repo_path.join(".git").join("worktrees")),
+            "Git directory should start with .git/worktrees"
+        );
+    }
+}
+
+const BACKPORT_DIR: &str = "git-backport";
+const BACKPORT_PATCHES_DIR: &str = "patches";
+const BACKPORT_STATE_FILE: &str = "state.json";
+
+/// Returns the path to the git-backport directory.
+pub(crate) fn get_backport_dir() -> Result<PathBuf, GitError> {
+    get_git_dir().map(|git_dir| git_dir.join(BACKPORT_DIR))
+}
+
+/// Returns the path to the git-backport patches directory.
+pub(crate) fn get_backport_patches_dir() -> Result<PathBuf, GitError> {
+    get_backport_dir().map(|backport_dir| backport_dir.join(BACKPORT_PATCHES_DIR))
+}
+
+/// Returns the path to the git-backport state file.
+pub(crate) fn get_backport_state_file() -> Result<PathBuf, GitError> {
+    get_backport_dir().map(|backport_dir| backport_dir.join(BACKPORT_STATE_FILE))
 }
 
 /// Internal function that resolves a remote to a URL with an optional working directory.

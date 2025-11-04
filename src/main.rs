@@ -1,6 +1,10 @@
+use core::fmt;
+use std::{collections::VecDeque, fs::File, path::PathBuf};
+
 use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{Level, error, info};
+use tracing::{Level, debug, error, info};
 use tracing_subscriber::filter::EnvFilter;
 use url::Url;
 
@@ -8,7 +12,100 @@ mod git;
 use git::{Hash, is_commit_in_ref, resolve_remote_url};
 
 #[derive(Debug, Error)]
-pub(crate) enum BackportError {}
+pub(crate) enum BackportError {
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("There are pending patches. Please run `git-backport pending resume` to resume them.")]
+    PendingPatches,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+enum PatchProvenance {}
+
+impl fmt::Display for PatchProvenance {
+    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PatchState {
+    // Provenance of the patch. Cosmetic only.
+    provenance: PatchProvenance,
+
+    // Path to the patch file.
+    path: PathBuf,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct State {
+    patches: VecDeque<PatchState>,
+}
+
+impl State {
+    #[allow(dead_code)]
+    #[must_use]
+    fn new(patches: &[PatchState]) -> Self {
+        let patches = patches.to_vec();
+
+        let mut queue: VecDeque<PatchState> = VecDeque::with_capacity(patches.len());
+        queue.extend(patches);
+
+        Self { patches: queue }
+    }
+
+    fn has_pending_state() -> bool {
+        let state_file = git::get_backport_state_file().unwrap();
+
+        state_file.exists()
+    }
+
+    fn load() -> Option<Self> {
+        let state_file = git::get_backport_state_file().unwrap();
+
+        if state_file.exists() {
+            let file = File::open(state_file).unwrap();
+            serde_json::from_reader(file).unwrap()
+        } else {
+            None
+        }
+    }
+
+    fn peek(&self) -> Option<&PatchState> {
+        self.patches.front()
+    }
+
+    fn pop(&mut self) -> Option<PatchState> {
+        self.patches.pop_front()
+    }
+
+    fn remove(self) {
+        let state_file = git::get_backport_state_file().unwrap();
+
+        std::fs::remove_file(state_file).unwrap();
+    }
+
+    fn save(&self) {
+        let state_file = git::get_backport_state_file().unwrap();
+        let file = File::create(state_file).unwrap();
+
+        serde_json::to_writer_pretty(file, self).unwrap();
+    }
+}
+
+fn run_state(state: &mut State) {
+    while let Some(patch) = state.peek() {
+        debug!("Applying patch {}", patch.path.display());
+
+        let _patch = state.pop().unwrap();
+
+        #[allow(unreachable_code)]
+        state.save();
+
+        std::fs::remove_file(&patch.path).unwrap();
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(about)]
@@ -40,6 +137,22 @@ enum Commands {
         #[arg(required = true)]
         urls: Vec<Url>,
     },
+    Pending {
+        #[command(subcommand)]
+        command: PendingCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PendingCommands {
+    /// Abort pending patches
+    Abort,
+
+    /// List pending patches
+    List,
+
+    /// Resume pending patches
+    Resume,
 }
 
 fn main() -> Result<(), BackportError> {
@@ -55,6 +168,16 @@ fn main() -> Result<(), BackportError> {
 
     let cli = Cli::parse();
 
+    let backport_dir = git::get_backport_dir().unwrap();
+    if !backport_dir.exists() {
+        std::fs::create_dir(&backport_dir).unwrap();
+    }
+
+    let patches_dir = git::get_backport_patches_dir().unwrap();
+    if !patches_dir.exists() {
+        std::fs::create_dir(&patches_dir).unwrap();
+    }
+
     match &cli.command {
         Commands::Commit {
             remote,
@@ -62,6 +185,10 @@ fn main() -> Result<(), BackportError> {
             hashes,
         } => match resolve_remote_url(remote) {
             Ok(url) => {
+                if State::has_pending_state() {
+                    return Err(BackportError::PendingPatches);
+                }
+
                 info!(
                     "Backporting {} commits from remote {} reference {}",
                     hashes.len(),
@@ -92,6 +219,49 @@ fn main() -> Result<(), BackportError> {
                 info!("  - {}", url);
             }
         }
+        Commands::Pending { command } => match command {
+            PendingCommands::Abort => {
+                info!("Aborting pending patches");
+                if let Some(state) = State::load() {
+                    state.remove();
+                    info!("Pending patches aborted");
+                } else {
+                    info!("No pending patches");
+                }
+            }
+            PendingCommands::List => {
+                info!("Listing pending patches");
+
+                if let Some(state) = State::load() {
+                    info!("Pending patches: {}", state.patches.len());
+                    for patch in state.patches {
+                        info!("  - {} ({})", patch.provenance, patch.path.display());
+                    }
+                } else {
+                    info!("No pending patches");
+                }
+            }
+            PendingCommands::Resume => {
+                info!("Resuming pending patches");
+                if let Some(mut state) = State::load() {
+                    info!("Resuming {} pending patches", state.patches.len());
+
+                    // Remove the first patch from the queue and assume it was applied successfully
+                    let _ = state.pop();
+
+                    // Save the state again to remove the applied patch from the queue
+                    state.save();
+
+                    // Run the state again to apply the remaining patches
+                    run_state(&mut state);
+
+                    // Remove the state file now that all patches were applied successfully
+                    state.remove();
+                } else {
+                    info!("No pending patches");
+                }
+            }
+        },
     };
 
     Ok(())
