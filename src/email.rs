@@ -267,7 +267,11 @@ impl<'a> PatchEmail<'a> {
     }
 }
 
-pub(crate) fn prepare_patch(dir: &Path, source: Patch) -> Result<PathBuf, BackportError> {
+pub(crate) fn prepare_patch(
+    dir: &Path,
+    jira: &Url,
+    source: Patch,
+) -> Result<PathBuf, BackportError> {
     let patch = source.fetch(dir)?;
     let patch_content = fs::read_to_string(patch.path.as_ref().unwrap())
         .map_err(|e| BackportError::CommandFailed(format!("Failed to read patch file: {}", e)))?;
@@ -330,6 +334,7 @@ From: {author} <{email}>
 Date: {date}
 Subject: [PATCH] {mail_title}
 
+JIRA: {jira}
 Upstream Status: Posted {}
 
 Author: {mail_author}

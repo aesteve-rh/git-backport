@@ -1755,6 +1755,7 @@ mod resolve_remote_url_tests {
 
 pub(crate) fn prepare_patch(
     tmp_dir: &Path,
+    jira: &Url,
     remote_url: &Url,
     ref_name: &str,
     hash: &Hash,
@@ -1805,6 +1806,7 @@ From: {author} <{email}>
 Date: {date}
 Subject: [PATCH] {title}
 
+JIRA: {jira}
 Upstream Status: {remote_url} {ref_name}
 
 {message}

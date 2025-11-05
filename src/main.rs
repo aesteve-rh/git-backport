@@ -144,12 +144,20 @@ enum Commands {
         #[arg(default_value = "main", long = "ref")]
         ref_name: String,
 
+        // URL to the Jira ticket
+        #[arg(short, long)]
+        jira: Url,
+
         /// Commit hashes to backport
         #[arg(required = true)]
         hashes: Vec<Hash>,
     },
     /// Backport a patch by URL
     Patch {
+        // URL to the Jira ticket
+        #[arg(short, long)]
+        jira: Url,
+
         /// Patch URLs or message IDs to backport
         #[arg(required = true)]
         urls: Vec<Patch>,
@@ -199,6 +207,7 @@ fn main() -> Result<(), BackportError> {
         Commands::Commit {
             remote,
             ref_name,
+            jira,
             hashes,
         } => match resolve_remote_url(remote) {
             Ok(url) => {
@@ -227,7 +236,8 @@ fn main() -> Result<(), BackportError> {
                         debug!("Preparing patch for commit {}", hash.as_ref());
                         PatchState {
                             provenance: PatchProvenance::Hash(hash.clone()),
-                            path: git::prepare_patch(&patches_dir, &url, ref_name, hash).unwrap(),
+                            path: git::prepare_patch(&patches_dir, jira, &url, ref_name, hash)
+                                .unwrap(),
                         }
                     })
                     .collect::<Vec<_>>();
@@ -246,7 +256,7 @@ fn main() -> Result<(), BackportError> {
                 std::process::exit(1);
             }
         },
-        Commands::Patch { urls } => {
+        Commands::Patch { jira, urls } => {
             if State::has_pending_state() {
                 return Err(BackportError::PendingPatches);
             }
@@ -272,7 +282,7 @@ fn main() -> Result<(), BackportError> {
                                 PatchProvenance::MessageId(msgid.clone())
                             }
                         },
-                        path: email::prepare_patch(&patches_dir, patch).unwrap(),
+                        path: email::prepare_patch(&patches_dir, jira, patch).unwrap(),
                     }
                 })
                 .collect::<Vec<_>>();
