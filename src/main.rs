@@ -8,6 +8,7 @@ use tracing::{Level, debug, error, info};
 use tracing_subscriber::filter::EnvFilter;
 use url::Url;
 
+mod email;
 mod git;
 mod rfc5322;
 
@@ -15,6 +16,9 @@ use git::{Hash, do_commit, is_commit_in_ref, resolve_remote_url};
 
 #[derive(Debug, Error)]
 pub(crate) enum BackportError {
+    #[error("Command failed: {0}")]
+    CommandFailed(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
