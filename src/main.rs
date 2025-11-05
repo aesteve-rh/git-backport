@@ -12,7 +12,9 @@ mod email;
 mod git;
 mod rfc5322;
 
+use email::{Patch, PatchSource};
 use git::{Hash, do_commit, is_commit_in_ref, resolve_remote_url};
+use rfc5322::MessageId;
 
 #[derive(Debug, Error)]
 pub(crate) enum BackportError {
@@ -29,11 +31,15 @@ pub(crate) enum BackportError {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 enum PatchProvenance {
     Hash(Hash),
+    MessageId(MessageId),
+    Url(Url),
 }
 
 impl fmt::Display for PatchProvenance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            PatchProvenance::Url(url) => f.write_str(url.as_str()),
+            PatchProvenance::MessageId(msgid) => f.write_str(msgid.as_ref()),
             PatchProvenance::Hash(hash) => f.write_str(hash.as_ref()),
         }
     }
@@ -144,9 +150,9 @@ enum Commands {
     },
     /// Backport a patch by URL
     Patch {
-        /// Patch URLs to backport
+        /// Patch URLs or message IDs to backport
         #[arg(required = true)]
-        urls: Vec<Url>,
+        urls: Vec<Patch>,
     },
     Pending {
         #[command(subcommand)]
@@ -241,10 +247,44 @@ fn main() -> Result<(), BackportError> {
             }
         },
         Commands::Patch { urls } => {
-            info!("Backporting {} patches by URL", urls.len());
-            for url in urls {
-                info!("  - {}", url);
+            if State::has_pending_state() {
+                return Err(BackportError::PendingPatches);
             }
+
+            info!("Backporting {} patches by URL", urls.len());
+
+            let temp_dir = tempfile::tempdir().unwrap();
+            let temp_dir_path = temp_dir.keep();
+
+            debug!("Temporary directory: {}", temp_dir_path.display());
+
+            let patches = urls
+                .iter()
+                .map(|url| {
+                    debug!("Fetching patch from {}", url.to_url());
+
+                    let patch = url.clone().fetch(&temp_dir_path).unwrap();
+
+                    PatchState {
+                        provenance: match patch.source() {
+                            PatchSource::Url(url) => PatchProvenance::Url(url.clone()),
+                            PatchSource::MessageId(msgid) => {
+                                PatchProvenance::MessageId(msgid.clone())
+                            }
+                        },
+                        path: email::prepare_patch(&patches_dir, patch).unwrap(),
+                    }
+                })
+                .collect::<Vec<_>>();
+
+            let mut state = State::new(&patches);
+            state.save();
+
+            run_state(&mut state);
+
+            info!("Backported {} patches", urls.len());
+
+            state.remove();
         }
         Commands::Pending { command } => match command {
             PendingCommands::Abort => {
