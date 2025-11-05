@@ -9,6 +9,7 @@ use tracing_subscriber::filter::EnvFilter;
 use url::Url;
 
 mod git;
+mod rfc5322;
 
 use git::{Hash, do_commit, is_commit_in_ref, resolve_remote_url};
 
