@@ -8,10 +8,12 @@ use tracing::{Level, debug, error, info};
 use tracing_subscriber::filter::EnvFilter;
 use url::Url;
 
+mod cve;
 mod email;
 mod git;
 mod rfc5322;
 
+use cve::Cve;
 use email::{Patch, PatchSource};
 use git::{Hash, do_commit, is_commit_in_ref, resolve_remote_url};
 use rfc5322::MessageId;
@@ -148,6 +150,10 @@ enum Commands {
         #[arg(short, long)]
         jira: Url,
 
+        /// CVE identifier to record in every backported commit. Can be repeated.
+        #[arg(long = "cve", value_name = "CVE")]
+        cves: Vec<Cve>,
+
         /// Commit hashes to backport
         #[arg(required = true)]
         hashes: Vec<Hash>,
@@ -157,6 +163,10 @@ enum Commands {
         // URL to the Jira ticket
         #[arg(short, long)]
         jira: Url,
+
+        /// CVE identifier to record in every backported patch. Can be repeated.
+        #[arg(long = "cve", value_name = "CVE")]
+        cves: Vec<Cve>,
 
         /// Patch URLs or message IDs to backport
         #[arg(required = true)]
@@ -208,6 +218,7 @@ fn main() -> Result<(), BackportError> {
             remote,
             ref_name,
             jira,
+            cves,
             hashes,
         } => match resolve_remote_url(remote) {
             Ok(url) => {
@@ -236,8 +247,15 @@ fn main() -> Result<(), BackportError> {
                         debug!("Preparing patch for commit {}", hash.as_ref());
                         PatchState {
                             provenance: PatchProvenance::Hash(hash.clone()),
-                            path: git::prepare_patch(&patches_dir, jira, &url, ref_name, hash)
-                                .unwrap(),
+                            path: git::prepare_patch(
+                                &patches_dir,
+                                jira,
+                                cves,
+                                &url,
+                                ref_name,
+                                hash,
+                            )
+                            .unwrap(),
                         }
                     })
                     .collect::<Vec<_>>();
@@ -256,7 +274,7 @@ fn main() -> Result<(), BackportError> {
                 std::process::exit(1);
             }
         },
-        Commands::Patch { jira, urls } => {
+        Commands::Patch { jira, cves, urls } => {
             if State::has_pending_state() {
                 return Err(BackportError::PendingPatches);
             }
@@ -282,7 +300,7 @@ fn main() -> Result<(), BackportError> {
                                 PatchProvenance::MessageId(msgid.clone())
                             }
                         },
-                        path: email::prepare_patch(&patches_dir, jira, patch).unwrap(),
+                        path: email::prepare_patch(&patches_dir, jira, cves, patch).unwrap(),
                     }
                 })
                 .collect::<Vec<_>>();

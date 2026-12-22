@@ -17,6 +17,7 @@ A command-line tool for backporting commits or patches from one git branch to an
 - **Commit Backporting**: Backport commits by their hash from a remote branch
 - **Patch Backporting**: Backport patches from URLs or message IDs (e.g., from mailing lists)
 - **Jira Integration**: Automatically includes Jira ticket URLs in patch headers
+- **CVE Tracking**: Records CVE identifiers in patch headers
 - **State Management**: Tracks pending patches, allowing you to resume interrupted backports
 - **Git Worktree Support**: Works correctly with git worktrees
 - **Validation**: Verifies commits exist in the specified reference before backporting
@@ -44,6 +45,7 @@ The binary will be available at `target/release/git-backport`.
 2. **Patch Creation**: Generates patch files with proper headers including:
    - Original commit information
    - Jira ticket URL
+   - CVE identifiers, if any
    - Upstream status (remote URL and reference)
    - Signed-off-by line
 3. **State Tracking**: Saves patch queue to `.git/git-backport/state.json`
@@ -83,6 +85,16 @@ git-backport commit \
   abc123 \
   def456 \
   ghi789
+```
+
+### Backport a Commit Fixing a CVE
+
+```bash
+# Backport commit abc123 and record the CVE it fixes (--cve can be repeated)
+git-backport commit \
+  --jira https://jira.example.com/browse/PROJ-123 \
+  --cve CVE-2024-56625 \
+  abc123def4567890123456789012345678901234
 ```
 
 ### Backport from a Patch URL

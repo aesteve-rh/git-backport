@@ -16,6 +16,7 @@ use url::Url;
 
 use crate::{
     BackportError,
+    cve::{self, Cve},
     rfc5322::{MessageId, ParseMessageError},
 };
 
@@ -270,6 +271,7 @@ impl<'a> PatchEmail<'a> {
 pub(crate) fn prepare_patch(
     dir: &Path,
     jira: &Url,
+    cves: &[Cve],
     source: Patch,
 ) -> Result<PathBuf, BackportError> {
     let patch = source.fetch(dir)?;
@@ -326,6 +328,7 @@ pub(crate) fn prepare_patch(
         .collect::<Vec<_>>()
         .join("\n");
     let content = parsed_patch.patch_content();
+    let cve_lines = cve::header_lines(cves);
 
     let message = format!(
         "\
@@ -335,7 +338,7 @@ Date: {date}
 Subject: [PATCH] {mail_title}
 
 JIRA: {jira}
-Upstream Status: Posted {}
+{cve_lines}Upstream Status: Posted {}
 
 Author: {mail_author}
 Date:   {mail_date}

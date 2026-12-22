@@ -14,7 +14,9 @@ use thiserror::Error;
 use tracing::debug;
 use url::Url;
 
-/// Error type for parsing hash or URL
+use crate::cve::{self, Cve};
+
+/// Error type for parsing hash, CVE or URL
 #[derive(Debug, Error, Clone)]
 pub(crate) enum ParseError {
     #[error("Input is empty")]
@@ -1756,6 +1758,7 @@ mod resolve_remote_url_tests {
 pub(crate) fn prepare_patch(
     tmp_dir: &Path,
     jira: &Url,
+    cves: &[Cve],
     remote_url: &Url,
     ref_name: &str,
     hash: &Hash,
@@ -1798,6 +1801,7 @@ pub(crate) fn prepare_patch(
 
     let title = get_commit_title(hash).unwrap();
     let message = get_commit_message(hash).unwrap();
+    let cve_lines = cve::header_lines(cves);
 
     let message = format!(
         "\
@@ -1807,7 +1811,7 @@ Date: {date}
 Subject: [PATCH] {title}
 
 JIRA: {jira}
-Upstream Status: {remote_url} {ref_name}
+{cve_lines}Upstream Status: {remote_url} {ref_name}
 
 {message}
 
