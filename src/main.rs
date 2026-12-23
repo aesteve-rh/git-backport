@@ -54,6 +54,14 @@ struct PatchState {
     path: PathBuf,
 }
 
+impl PatchState {
+    fn discard(&self) {
+        if let Err(err) = std::fs::remove_file(&self.path) {
+            debug!("Could not remove {}: {err}", self.path.display());
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct State {
     patches: VecDeque<PatchState>,
@@ -97,6 +105,11 @@ impl State {
 
     fn remove(self) {
         let state_file = git::get_backport_state_file().unwrap();
+
+        // Patches still queued, when aborting, are never applied
+        for patch in &self.patches {
+            patch.discard();
+        }
 
         std::fs::remove_file(state_file).unwrap();
     }
@@ -324,7 +337,9 @@ fn main() -> Result<(), BackportError> {
                     info!("Resuming {} pending patches", state.patches.len());
 
                     // Remove the first patch from the queue and assume it was applied successfully
-                    let _ = state.pop();
+                    if let Some(patch) = state.pop() {
+                        patch.discard();
+                    }
 
                     // Save the state again to remove the applied patch from the queue
                     state.save();
